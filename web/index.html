@@ -322,6 +322,7 @@
 
   /* ---- Live transcript ---- */
   .feed-card { flex: 1; }
+  .feed-card.hidden { display: none; }
   #feed { padding: 18px 22px; font-size: 15.5px; line-height: 1.75; }
   .empty { color: var(--dim); font-style: italic; padding: 26px 0; text-align: center; }
   #feed > .empty {
@@ -350,12 +351,12 @@
     border-top: 1px solid #e5e9f0; background: #f8fafc;
     font-size: 13px; font-style: italic; font-weight: 600; color: var(--blue);
   }
-  #summaryPanel { display: none; flex: 0 0 auto; }
+  #summaryPanel { display: none; flex: 1; min-height: 0; }
   #summaryPanel.visible { display: flex; }
   #summaryBox {
-    width: 100%; border: none; border-radius: 0; padding: 14px 20px;
+    flex: 1; width: 100%; border: none; border-radius: 0; padding: 14px 20px;
     font: 13.5px/1.65 var(--font); color: var(--ink); background: #fff;
-    resize: vertical; min-height: 110px; outline: none;
+    resize: none; min-height: 110px; outline: none;
   }
   #summaryBox:focus { box-shadow: none; }
   .saved-topic { text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--muted); }
@@ -552,7 +553,7 @@
 
       <div id="notice"></div>
 
-      <div class="card feed-card">
+      <div id="feedCard" class="card feed-card">
         <div class="card-head">
           <span class="card-title">Live Transcript Feed</span>
           <span id="count" class="meta-chip">0 lines</span>
@@ -569,6 +570,7 @@
             <button id="btnSaveSummary" class="small primary">Save edits</button>
             <a id="downloadSummary" class="link" href="#" download>Download summary</a>
             <a id="btnOpenArchive" class="link" href="#archive" style="cursor:pointer;">Open in Archive &rarr;</a>
+            <button id="btnCloseSummary" class="small danger">Close</button>
           </div>
         </div>
         <textarea id="summaryBox" spellcheck="false"></textarea>
@@ -689,6 +691,10 @@
   $('modeSwitch').addEventListener('click', toggleMode);
   $('modeSwitch').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleMode(); } });
 
+  function showSummaryPanel(show) {
+    $('summaryPanel').classList.toggle('visible', !!show);
+    $('feedCard').classList.toggle('hidden', !!show);
+  }
   function clearFeed(isRecording) {
     $('feed').innerHTML = '<div class="empty">' + (isRecording ? 'Listening... transcript lines will appear here.' : 'Ready for next call.') + '</div>';
     $('interim').textContent = '';
@@ -696,7 +702,7 @@
     $('count').textContent = '0 lines';
     $('saveStatus').textContent = isRecording ? 'Recording in progress...' : 'No transcript saved yet.';
     $('download').style.display = 'none';
-    $('summaryPanel').classList.remove('visible');
+    showSummaryPanel(false);
     $('savedTopic').textContent = '';
     $('savedPrio').style.display = 'none';
   }
@@ -947,9 +953,9 @@
           p.style.display = 'inline-block';
           $('downloadSummary').href = '/transcripts/' + encodeURIComponent(msg.summary_filename);
           $('downloadSummary').download = msg.summary_filename;
-          $('summaryPanel').classList.add('visible');
+          showSummaryPanel(true);
         } else {
-          $('summaryPanel').classList.remove('visible');
+          showSummaryPanel(false);
         }
         detail = null;
         loadCalls();
@@ -965,6 +971,7 @@
   $('btnSaveSummary').addEventListener('click', () => {
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({action:'save_summary', content:$('summaryBox').value}));
   });
+  $('btnCloseSummary').addEventListener('click', () => showSummaryPanel(false));
 
   function tick() { $('clock').textContent = new Date().toLocaleTimeString('en-GB', {hour12:false}); }
   setInterval(tick, 1000); tick();
