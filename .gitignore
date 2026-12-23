@@ -3,6 +3,8 @@ __pycache__/
 .venv/
 venv/
 transcripts/
+.libs/
+worker.log
 models/blobs/
 models/.locks/
 models/models--*/
