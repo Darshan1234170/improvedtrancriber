@@ -2,7 +2,7 @@
 
 **Unified Disaster Management & Call Transcription Dispatch System**
 
-An upgraded version of the call-transcriber project: real-time Nepali/Hindi call transcription, hands-free Auto mode, AI-generated incident briefs, a searchable archive, and a clean disaster-management dashboard. All local listeners stay on `127.0.0.1`.
+An upgraded version of the call-transcriber project: real-time Nepali/Hindi call transcription, hands-free Auto mode, AI-generated incident briefs, a searchable archive, and a clean disaster-management dashboard. The dashboard is accessible from other devices on the same Wi-Fi/LAN, while the softphone UDP hook stays local to the host machine.
 
 ---
 
@@ -47,12 +47,14 @@ An upgraded version of the call-transcriber project: real-time Nepali/Hindi call
 
 ## Dashboard & local endpoints
 
-| Service | Address |
-| --- | --- |
-| Dashboard | `http://127.0.0.1:8768/` |
-| Incident Archive | `http://127.0.0.1:8768/portal` |
-| WebSocket (live events) | `ws://127.0.0.1:8766` |
-| Softphone event listener (UDP) | `udp://127.0.0.1:8767` |
+| Service | Local address | Same Wi-Fi/LAN |
+| --- | --- | --- |
+| Dashboard | `http://127.0.0.1:8768/` | `http://<host-ip>:8768/` |
+| Incident Archive | `http://127.0.0.1:8768/portal` | `http://<host-ip>:8768/portal` |
+| WebSocket (live events) | `ws://127.0.0.1:8766` | `ws://<host-ip>:8766` |
+| Softphone event listener (UDP) | `udp://127.0.0.1:8767` | local only |
+
+The HTTP dashboard and WebSocket bind to `0.0.0.0` by default so you can open the dashboard from a laptop or phone on the same Wi-Fi network. To restrict access to this machine only, launch with `TRANSCRIBER_HOST=127.0.0.1 ./run.sh`.
 
 ### REST API
 
@@ -166,6 +168,8 @@ chmod 600 ~/.config/call_transcriber/gemini_api_key.txt
 
 Open the dashboard at **http://127.0.0.1:8768/**.
 
+To open it from another device on the same Wi-Fi, find this machine's LAN IP (for example `hostname -I`) and visit `http://<host-ip>:8768/` (e.g. `http://192.168.1.81:8768/`). Allow port `8768` and `8766` through the host firewall if one is enabled.
+
 ---
 
 ## Windows deployment
@@ -233,7 +237,7 @@ Current test coverage includes conversation detection (Auto mode start/end rules
 
 ## Privacy & security notes
 
-- The WebSocket, HTTP dashboard, and UDP hook listener bind to `127.0.0.1` only.
+- The HTTP dashboard (`8768`) and WebSocket (`8766`) bind to all interfaces so devices on the same Wi-Fi/LAN can connect. The UDP softphone hook (`8767`) remains bound to `127.0.0.1` only. Use only on a trusted network — the dashboard has no login screen. To restrict to local-only access, start with `TRANSCRIBER_HOST=127.0.0.1 ./run.sh`.
 - Your Gemini API key is stored outside the repository (`~/.config/call_transcriber/gemini_api_key.txt` or `%LOCALAPPDATA%\CallTranscriber\gemini_api_key.txt`) and file permissions are set to `600` where supported.
 - In Local mode, transcription runs entirely offline. Audio is sent to Gemini only when Cloud transcription or Gemini summarization is used.
 - `transcripts/`, `.venv/`, `.libs/`, and `worker.log` are excluded from version control. Model files are tracked with Git LFS.

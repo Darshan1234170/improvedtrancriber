@@ -17,6 +17,7 @@ import errno
 import json
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 import math
+import os
 import socket
 import subprocess
 import sys
@@ -48,7 +49,10 @@ NE_MODEL = MODELS_DIR / "ne" / "model.int8.onnx"
 HI_MODEL = MODELS_DIR / "hi" / "model.int8.onnx"
 TOKENS_FILE = MODELS_DIR / "tokens.txt"
 
-WS_HOST = "127.0.0.1"
+# Listen on all interfaces by default so the dashboard can be opened from
+# another device on the same Wi-Fi/LAN. Set TRANSCRIBER_HOST=127.0.0.1 to
+# restrict access to this machine only.
+WS_HOST = os.environ.get("TRANSCRIBER_HOST", "0.0.0.0")
 WS_PORT = 8766
 HTTP_PORT = 8768
 
@@ -549,10 +553,25 @@ class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def local_network_ip() -> str:
+    """Best-effort detection of this machine's LAN IP (no packets are sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+    except OSError:
+        return ""
+
+
 def start_dashboard_server():
     server = DashboardServer((WS_HOST, HTTP_PORT), DashboardHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"Dashboard running at http://{WS_HOST}:{HTTP_PORT}")
+    if WS_HOST in ("0.0.0.0", "::"):
+        print(f"  Local:   http://127.0.0.1:{HTTP_PORT}")
+        lan_ip = local_network_ip()
+        if lan_ip:
+            print(f"  Network: http://{lan_ip}:{HTTP_PORT}")
 
 
 def handle_softphone_event(event: str, caller_id: str = ""):
