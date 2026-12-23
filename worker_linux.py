@@ -1,124 +1,77 @@
 #!/usr/bin/env python3
-"""
-Local Linux WebSocket & UDP worker for real-time Nepali/Hindi call transcription
-and Nepal Police incident classification using sherpa-onnx (no LLMs, no PyTorch, no cloud APIs).
+"""Linux WhatsApp call transcriber with a local dashboard.
 
-Features:
-  * Starts transcription only after an explicit softphone or UI call-start event
-  * Stops after 15 seconds without detected speech on either side
-  * 16 kHz mono float32 audio from the microphone and PulseAudio/PipeWire monitor
-  * Two sherpa-onnx OfflineRecognizers (Nepali + Hindi) via from_nemo_ctc
-  * Standby / Ringing / In-Call / Ended state machine
-  * WebSocket UI actions: simulate_ringing, call_start, call_end, set_lang, set_incident, save_note, open_txt
-  * Auto-saves UTF-8-sig .txt transcripts with BOM header
-  * Incident classification via weighted keywords + RapidFuzz (fuzz.ratio >= 84)
-  * Real-time streaming ASR with pre-ring buffer, extended silence commit, audio normalization
-  * clean_transcript() normalization for Devanagari consistency
-  * Linphone/MicroSIP bridge via UDP 127.0.0.1:8767 + WebSocket 127.0.0.1:8766
+Dashboard: http://127.0.0.1:8768
+WebSocket: ws://127.0.0.1:8766
+
+Click "Transcribe" to start capturing both sides of the call and "Finish" to
+save the plain-text transcript to the transcripts folder.
+
+PulseAudio/PipeWire monitor (remote caller) -> sender
+Microphone (your voice) -> receiver
 """
 
 import argparse
 import asyncio
 import errno
 import json
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 import math
-import os
-import socket
 import subprocess
 import sys
-import time
 import threading
-import shutil
-import unicodedata
-from datetime import datetime
 from collections import deque
+from datetime import datetime
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
 import numpy as np
 import sherpa_onnx
 import sounddevice as sd
-from websockets.exceptions import ConnectionClosed
+from scipy.signal import resample_poly
 from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import serve
-from rapidfuzz import fuzz
-from scipy.signal import resample_poly
 
-from conversation_detector import ConversationDetector
-from incident_classifier import CallIncidentTracker, INCIDENT_RULES
+import cloud_transcriber
 from nepali_normalizer import clean_transcript
+from summary_report import build_summary_report
 
 BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
 MODELS_DIR = BASE_DIR / "models"
 NE_MODEL = MODELS_DIR / "ne" / "model.int8.onnx"
 HI_MODEL = MODELS_DIR / "hi" / "model.int8.onnx"
 TOKENS_FILE = MODELS_DIR / "tokens.txt"
-TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
 
 WS_HOST = "127.0.0.1"
 WS_PORT = 8766
-UDP_PORT = 8767
-
-# ──────────────────────────────────────────────────────────────────────
-# Recognizer initialization
-# ──────────────────────────────────────────────────────────────────────
+HTTP_PORT = 8768
 
 recognizers = {}
 rec_lock = threading.Lock()
 active_lang = "ne"
-
-# ──────────────────────────────────────────────────────────────────────
-# Global state
-# ──────────────────────────────────────────────────────────────────────
+engine = "local"
+cloud_executor = ThreadPoolExecutor(max_workers=4)
+pending_futures: set = set()
+pending_lock = threading.Lock()
 
 is_transcribing = False
 stop_event = threading.Event()
-call_state = "STANDBY"
-caller_id = "Unknown"
 call_started_at = None
-conversation_detector = ConversationDetector()
-
-tracker = CallIncidentTracker()
-current_incident = {
-    "code": "GENERAL_INQUIRY",
-    "label": "General Inquiry / Unclassified",
-    "dispatch": "Police Control (100)",
-    "priority": "NORMAL",
-    "confidence": 0.0,
-}
-
-current_txt_path = None
 transcript_lines: list[str] = []
-file_lock = threading.Lock()
 transcript_lock = threading.Lock()
-
+summary_path: Path | None = None
 clients: set = set()
 ws_loop: asyncio.AbstractEventLoop | None = None
 
-# ──────────────────────────────────────────────────────────────────────
-# Audio processing constants (upgraded per spec)
-# ──────────────────────────────────────────────────────────────────────
-
-# Ring buffer: ~0.38s of pre-speech audio captured before rms >= 0.005 triggers
-PRE_RING_BUF_CHUNKS = 6  # 6 chunks @ ~64ms each = ~0.38s
-
-# Allow natural pauses in long sentences and avoid forcing short utterance boundaries.
-SILENCE_COMMIT_SAMPLES = int(16000 * 1.2)   # 1.2s
-PARTIAL_STEP_SAMPLES = int(16000 * 0.9)     # 0.9s
-MAX_UTTERANCE_SAMPLES = int(16000 * 20.0)   # 20.0s
-
-# Audio normalization: peak amplitude scale + trailing-zero padding
-PEAK_NORMALIZATION = 0.75
-TRAILING_PAD_SAMPLES = int(16000 * 0.15)     # 2400 samples ≈ 0.15s
-
-# ──────────────────────────────────────────────────────────────────────
-# Recognizer initialization
-# ──────────────────────────────────────────────────────────────────────
 
 def init_recognizers():
     for path, label in [(NE_MODEL, "Nepali model"), (HI_MODEL, "Hindi model"), (TOKENS_FILE, "tokens.txt")]:
         if not path.exists():
             print(f"ERROR: {label} not found at {path}. Run `python3 setup_models.py` first.", file=sys.stderr)
-            sys.exit(1)
+            raise SystemExit(1)
 
     print("Loading sherpa-onnx IndicConformer INT8 models (Nepali + Hindi)...")
     with rec_lock:
@@ -137,128 +90,84 @@ def init_recognizers():
     print("Models loaded successfully.")
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Text-to-file and broadcast helpers
-# ──────────────────────────────────────────────────────────────────────
-
-def build_txt_content() -> str:
-    dt_str = call_started_at.strftime("%Y-%m-%d %H:%M:%S") if call_started_at else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    header = [
-        "==================================================",
-        "NEPAL POLICE CONTROL ROOM - CALL TRANSCRIPT",
-        f"Date/Time : {dt_str}",
-        f"Caller ID : {caller_id}",
-        f"Incident  : {current_incident['label']} [{current_incident['priority']}]",
-        f"Dispatch  : {current_incident['dispatch']}",
-        "==================================================",
-        "",
-    ]
-    return "\n".join(header + transcript_lines) + "\n"
+def broadcast(payload: dict):
+    if not ws_loop or not clients:
+        return
+    msg = json.dumps(payload, ensure_ascii=False)
+    for ws in list(clients):
+        asyncio.run_coroutine_threadsafe(ws.send(msg), ws_loop)
 
 
-def extract_transcript_lines(content: str) -> list[str]:
-    separator = "=================================================="
-    _, found, remainder = content.partition(separator)
-    if found:
-        _, found, remainder = remainder.partition(separator)
-        if found:
-            return remainder.lstrip("\r\n").splitlines()
-    return content.splitlines()
-
-
-def write_txt_file(sync_ui: bool = True):
-    global current_txt_path
-    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-    with file_lock:
-        if current_txt_path is None:
-            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            safe_cid = "".join(c for c in caller_id if c.isalnum() or c in ("-", "_")) or "Unknown"
-            current_txt_path = TRANSCRIPTS_DIR / f"Call_{stamp}_{safe_cid}.txt"
-        with transcript_lock:
-            content = build_txt_content()
-            incident = current_incident.copy()
-        with open(current_txt_path, "w", encoding="utf-8-sig") as f:
-            f.write(content)
-            f.flush()
-    if sync_ui:
-        broadcast({
-            "type": "file_sync",
-            "filename": current_txt_path.name,
-            "content": content,
-            "incident": incident,
-        })
-
-
-def handle_incoming(cid: str):
-    global call_state, caller_id
-    if cid:
-        caller_id = cid.strip()
-    call_state = "RINGING"
-    broadcast({
-        "type": "call_state",
-        "state": "RINGING",
-        "caller_id": caller_id,
-    })
-
-
-def handle_call_start(cid: str = ""):
-    global is_transcribing, call_state, caller_id, call_started_at
-    global current_incident, current_txt_path, transcript_lines
-
-    clean_cid = (cid or "").strip() or caller_id or "Unknown"
-
+def start_transcribe():
+    global is_transcribing, call_started_at, summary_path
     if is_transcribing:
         return
-
-    caller_id = clean_cid
     call_started_at = datetime.now()
-    call_state = "IN_CALL"
+    summary_path = None
+    with transcript_lock:
+        transcript_lines.clear()
     is_transcribing = True
-    conversation_detector.session_started()
-
-    with file_lock:
-        with transcript_lock:
-            tracker.reset()
-            current_incident = tracker.update("")
-            transcript_lines = []
-            current_txt_path = None
-    write_txt_file(sync_ui=False)
-
-    broadcast({
-        "type": "call_state",
-        "state": "IN_CALL",
-        "caller_id": caller_id,
-        "filename": current_txt_path.name if current_txt_path else "",
-    })
-    write_txt_file(sync_ui=True)
+    broadcast({"type": "call_state", "state": "TRANSCRIBING", "lang": active_lang})
 
 
-def handle_call_end(cid: str = ""):
-    global is_transcribing, call_state
+def save_summary(content: str):
+    global summary_path
+    if not isinstance(content, str):
+        return
+    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    if summary_path is None:
+        stamp = (call_started_at or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+        summary_path = TRANSCRIPTS_DIR / f"Call_{stamp}_summary.txt"
+    with open(summary_path, "w", encoding="utf-8-sig", newline="\n") as f:
+        f.write(content)
+    print(f"Summary saved: {summary_path}")
+    broadcast({"type": "summary_saved", "filename": summary_path.name, "path": str(summary_path)})
+
+
+def finish_transcribe():
+    global is_transcribing, summary_path
+    if not is_transcribing:
+        return
     is_transcribing = False
-    call_state = "ENDED"
-    conversation_detector.session_ended()
-    write_txt_file(sync_ui=True)
+    with pending_lock:
+        pending = list(pending_futures)
+    if pending:
+        futures_wait(pending, timeout=30)
+    with transcript_lock:
+        lines = list(transcript_lines)
+    content = "\n".join(lines) + "\n" if lines else ""
+    filename = ""
+    path_str = ""
+    summary = ""
+    summary_filename = ""
+    summary_file_path = ""
+    if lines:
+        TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = (call_started_at or datetime.now()).strftime("%Y-%m-%d_%H-%M-%S")
+        filename = f"Call_{stamp}.txt"
+        target = TRANSCRIPTS_DIR / filename
+        with open(target, "w", encoding="utf-8-sig", newline="\n") as f:
+            f.write(content)
+        path_str = str(target)
+        print(f"Transcript saved: {path_str}")
+
+        summary = build_summary_report(lines, call_started_at)
+        summary_filename = f"Call_{stamp}_summary.txt"
+        summary_path = TRANSCRIPTS_DIR / summary_filename
+        with open(summary_path, "w", encoding="utf-8-sig", newline="\n") as f:
+            f.write(summary)
+        summary_file_path = str(summary_path)
+        print(f"Summary saved: {summary_file_path}")
     broadcast({
-        "type": "call_state",
-        "state": "ENDED",
-        "caller_id": caller_id,
-        "filename": current_txt_path.name if current_txt_path else "",
+        "type": "saved",
+        "filename": filename,
+        "path": path_str,
+        "content": content,
+        "summary": summary,
+        "summary_filename": summary_filename,
+        "summary_path": summary_file_path,
     })
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Audio normalization helper
-# ──────────────────────────────────────────────────────────────────────
-
-def normalize_audio(audio_16k: np.ndarray) -> np.ndarray:
-    audio_16k = audio_16k - float(np.mean(audio_16k))
-    peak = float(np.max(np.abs(audio_16k)))
-    if peak > 0.015:
-        gain = min(3.0, 0.55 / peak)
-        if gain > 1.0:
-            audio_16k = audio_16k * gain
-    return np.pad(audio_16k, (0, TRAILING_PAD_SAMPLES), mode="constant")
+    broadcast({"type": "call_state", "state": "IDLE", "lang": active_lang})
 
 
 def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
@@ -271,6 +180,16 @@ def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
         down=orig_sr // divisor,
         padtype="line",
     ).astype(np.float32, copy=False)
+
+
+def normalize_audio(audio_16k: np.ndarray) -> np.ndarray:
+    audio_16k = audio_16k - float(np.mean(audio_16k))
+    peak = float(np.max(np.abs(audio_16k)))
+    if peak > 0.015:
+        gain = min(3.0, 0.55 / peak)
+        if gain > 1.0:
+            audio_16k = audio_16k * gain
+    return np.pad(audio_16k, (0, 2400), mode="constant")
 
 
 def decode_audio(audio_16k: np.ndarray) -> tuple[str, str]:
@@ -290,24 +209,39 @@ def decode_audio(audio_16k: np.ndarray) -> tuple[str, str]:
         return text, lang
 
 
-def list_audio_input_devices():
-    print("Available audio input devices:")
-    found = False
-    for index, device_info in enumerate(sd.query_devices()):
-        if device_info["max_input_channels"] > 0:
-            print(
-                f"  {index}: {device_info['name']} "
-                f"({device_info['max_input_channels']} input channels)"
-            )
-            found = True
-    if not found:
-        print("  No input devices found.")
+def _release_future(fut):
+    with pending_lock:
+        pending_futures.discard(fut)
+
+
+def finalize_utterance(text: str, lang: str, speaker: str):
+    if not text:
+        return
+    ts = datetime.now().strftime("%H:%M:%S")
+    with transcript_lock:
+        transcript_lines.append(f"[{ts}] {speaker}: {text}")
+    broadcast({
+        "type": "final",
+        "speaker": speaker,
+        "lang": lang,
+        "time": ts,
+        "text": text,
+    })
+
+
+def commit_cloud(buf: np.ndarray, speaker: str, lang: str):
+    try:
+        text = cloud_transcriber.transcribe_audio(buf, lang)
+    except Exception as exc:
+        print(f"[Cloud] Transcription failed: {exc}", file=sys.stderr)
+        broadcast({"type": "error", "message": str(exc)})
+        return
+    finalize_utterance(text, "cloud", speaker)
 
 
 def process_audio_stream(read_chunk, capture_sr: int, speaker: str):
-    global current_incident
     SR = 16000
-    preroll = deque(maxlen=PRE_RING_BUF_CHUNKS)
+    preroll = deque(maxlen=6)
     speech_buf = np.zeros(0, dtype=np.float32)
     silence_samples = 0
     last_partial_samples = 0
@@ -315,24 +249,19 @@ def process_audio_stream(read_chunk, capture_sr: int, speaker: str):
     noise_floor = 0.003
 
     def commit_buffer(buf: np.ndarray):
-        global current_incident
-        text, lang = decode_audio(buf)
-        if not text:
+        if engine == "cloud":
+            if not cloud_transcriber.has_api_key():
+                broadcast({"type": "error", "message": "Gemini API key is not configured."})
+                return
+            lang = active_lang
+            broadcast({"type": "cloud_pending", "speaker": speaker})
+            fut = cloud_executor.submit(commit_cloud, buf, speaker, lang)
+            with pending_lock:
+                pending_futures.add(fut)
+            fut.add_done_callback(_release_future)
             return
-        ts = datetime.now().strftime("%H:%M:%S")
-        with transcript_lock:
-            current_incident = tracker.update(text)
-            incident = current_incident.copy()
-            transcript_lines.append(f"[{ts}] {speaker}: {text}")
-        write_txt_file(sync_ui=True)
-        broadcast({
-            "type": "final",
-            "speaker": speaker,
-            "lang": lang,
-            "time": ts,
-            "text": text,
-            "incident": incident,
-        })
+        text, lang = decode_audio(buf)
+        finalize_utterance(text, lang, speaker)
 
     while not stop_event.is_set():
         try:
@@ -343,7 +272,6 @@ def process_audio_stream(read_chunk, capture_sr: int, speaker: str):
             break
         if samples is None:
             break
-
         chunk_16k = resample_to_16k(samples, capture_sr)
         if len(chunk_16k) == 0:
             continue
@@ -352,8 +280,6 @@ def process_audio_stream(read_chunk, capture_sr: int, speaker: str):
         thresh = max(0.0065, noise_floor * 2.2)
 
         if not is_transcribing:
-            if speech_buf.size >= 4000:
-                commit_buffer(speech_buf)
             speech_buf = np.zeros(0, dtype=np.float32)
             silence_samples = 0
             last_partial_samples = 0
@@ -361,10 +287,6 @@ def process_audio_stream(read_chunk, capture_sr: int, speaker: str):
             if rms_val < thresh:
                 noise_floor = 0.92 * noise_floor + 0.08 * min(rms_val, 0.01)
             preroll.clear()
-            continue
-
-        if conversation_detector.observe(speaker, rms_val >= thresh, True) == "end":
-            handle_call_end()
             continue
 
         if rms_val >= thresh:
@@ -384,20 +306,21 @@ def process_audio_stream(read_chunk, capture_sr: int, speaker: str):
         if len(speech_buf) == 0:
             continue
 
-        if len(speech_buf) - last_partial_samples >= PARTIAL_STEP_SAMPLES and len(speech_buf) >= int(SR * 0.5):
+        if len(speech_buf) - last_partial_samples >= int(SR * 0.9) and len(speech_buf) >= int(SR * 0.5):
             last_partial_samples = len(speech_buf)
-            text, lang = decode_audio(speech_buf)
-            if text and text != last_text:
-                last_text = text
-                broadcast({
-                    "type": "interim",
-                    "speaker": speaker,
-                    "lang": lang,
-                    "time": datetime.now().strftime("%H:%M:%S"),
-                    "text": text,
-                })
+            if engine == "local":
+                text, lang = decode_audio(speech_buf)
+                if text and text != last_text:
+                    last_text = text
+                    broadcast({
+                        "type": "interim",
+                        "speaker": speaker,
+                        "lang": lang,
+                        "time": datetime.now().strftime("%H:%M:%S"),
+                        "text": text,
+                    })
 
-        if silence_samples >= SILENCE_COMMIT_SAMPLES or len(speech_buf) >= MAX_UTTERANCE_SAMPLES:
+        if silence_samples >= int(SR * 1.2) or len(speech_buf) >= int(SR * 20.0):
             to_decode = speech_buf
             speech_buf = np.zeros(0, dtype=np.float32)
             silence_samples = 0
@@ -406,11 +329,10 @@ def process_audio_stream(read_chunk, capture_sr: int, speaker: str):
             commit_buffer(to_decode)
 
 
-def audio_capture_loop(device=None, speaker="OPERATOR"):
+def audio_capture_loop(device=None):
     device_info = sd.query_devices(device, "input")
     capture_sr = int(device_info["default_samplerate"])
     blocksize = max(1024, int(capture_sr * 0.064))
-
     with sd.InputStream(
         samplerate=capture_sr,
         channels=1,
@@ -419,42 +341,29 @@ def audio_capture_loop(device=None, speaker="OPERATOR"):
         blocksize=blocksize,
     ) as stream:
         print(f"[Audio] Microphone stream active: {device_info['name']} @ {capture_sr}Hz")
-        process_audio_stream(lambda: stream.read(blocksize)[0][:, 0], capture_sr, speaker)
+        process_audio_stream(lambda: stream.read(blocksize)[0][:, 0], capture_sr, "receiver")
 
 
 def system_output_capture_loop():
     command = [
-        "parec",
-        "--raw",
-        "--format=float32le",
-        "--rate=16000",
-        "--channels=1",
-        "--device=@DEFAULT_MONITOR@",
+        "parec", "--raw", "--format=float32le", "--rate=16000",
+        "--channels=1", "--device=@DEFAULT_MONITOR@",
     ]
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError:
-        print("[Audio] parec is required for Linux system-output capture; install pulseaudio-utils.", file=sys.stderr)
+        print("[Audio] parec is required for system-output capture; install pulseaudio-utils.", file=sys.stderr)
         return
-
     try:
         if process.stdout is None:
             raise RuntimeError("parec did not provide an audio stream")
         stdout = process.stdout
-
         print("[Audio] System-output monitor active (@DEFAULT_MONITOR@)")
         process_audio_stream(
-            lambda: (
-                np.frombuffer(raw, dtype="<f4")
-                if (raw := stdout.read(4096))
-                else None
-            ),
+            lambda: (np.frombuffer(raw, dtype="<f4") if (raw := stdout.read(4096)) else None),
             16000,
-            "CALLER",
+            "sender",
         )
-        if process.poll() is not None:
-            error = process.stderr.read().decode("utf-8", errors="replace").strip() if process.stderr else ""
-            print(f"[Audio] System-output capture stopped (parec exit {process.returncode}): {error}", file=sys.stderr)
     finally:
         if process.poll() is None:
             process.terminate()
@@ -465,168 +374,94 @@ def system_output_capture_loop():
             process.stderr.close()
 
 
-def audio_capture_worker(device=None, speaker="OPERATOR"):
+def audio_capture_worker(device=None):
     try:
-        audio_capture_loop(device, speaker)
+        audio_capture_loop(device)
     except sd.PortAudioError as exc:
         print(f"[Audio] Could not open input device {device!r}: {exc}", file=sys.stderr)
-        list_audio_input_devices()
 
 
 def system_output_capture_worker():
     try:
         system_output_capture_loop()
     except (OSError, RuntimeError) as exc:
-        print(f"[Audio] Could not capture Linux system output: {exc}", file=sys.stderr)
+        print(f"[Audio] Could not capture system output: {exc}", file=sys.stderr)
 
 
-# ──────────────────────────────────────────────────────────────────────
-# UDP hook listener
-# ──────────────────────────────────────────────────────────────────────
+class DashboardHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(WEB_DIR), **kwargs)
 
-def udp_hook_listener():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.bind((WS_HOST, UDP_PORT))
-    except OSError as exc:
-        sock.close()
-        print(f"[UDP] Could not bind to port {UDP_PORT}: {exc}", file=sys.stderr)
-        return
-    while True:
-        try:
-            data, _ = sock.recvfrom(4096)
-            payload = json.loads(data.decode("utf-8"))
-            ev = payload.get("event", "")
-            cid = payload.get("caller_id", "")
-            if ev == "incoming":
-                handle_incoming(cid)
-            elif ev in ("answer", "start", "call_start"):
-                handle_call_start(cid)
-            elif ev in ("end", "call_end"):
-                handle_call_end(cid)
-        except Exception as e:
-            print(f"UDP hook parse error: {e}", file=sys.stderr)
+    def do_GET(self):
+        prefix = "/transcripts/"
+        if self.path.startswith(prefix):
+            name = unquote(self.path[len(prefix):])
+            if not name or "/" in name or "\\" in name or ".." in name:
+                self.send_error(403)
+                return
+            target = TRANSCRIPTS_DIR / name
+            if not target.is_file() or target.parent.resolve() != TRANSCRIPTS_DIR.resolve():
+                self.send_error(404)
+                return
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        super().do_GET()
 
-
-# ──────────────────────────────────────────────────────────────────────
-# Linphone monitor loop
-# ──────────────────────────────────────────────────────────────────────
-
-def linphone_monitor_loop():
-    has_csh = shutil.which("linphonecsh") is not None
-    last_hook_state = ""
-    while True:
-        try:
-            pgrep = subprocess.run(["pgrep", "-x", "linphone"], capture_output=True)
-            running = pgrep.returncode == 0
-            broadcast({
-                "type": "microsip_status",
-                "client": "Linphone",
-                "running": running,
-            })
-            if has_csh and running:
-                res = subprocess.run(["linphonecsh", "status", "hook"], capture_output=True, text=True, timeout=1.5)
-                out = res.stdout.strip()
-                if out != last_hook_state:
-                    last_hook_state = out
-                    if "Incoming" in out or "Ringing" in out:
-                        handle_incoming(caller_id)
-                    elif "Connected" in out or "StreamsRunning" in out:
-                        handle_call_start(caller_id)
-                    elif "End" in out or "Released" in out or "Idle" in out:
-                        if is_transcribing:
-                            handle_call_end(caller_id)
-        except Exception:
-            pass
-        time.sleep(2.5)
+    def log_message(self, format, *args):
+        pass
 
 
-# ──────────────────────────────────────────────────────────────────────
-# WebSocket handler
-# ──────────────────────────────────────────────────────────────────────
+class DashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
-clients: set = set()
 
-def broadcast(payload: dict):
-    if not ws_loop or not clients:
-        return
-    msg = json.dumps(payload, ensure_ascii=False)
-    for ws in list(clients):
-        asyncio.run_coroutine_threadsafe(ws.send(msg), ws_loop)
+def start_dashboard_server():
+    server = DashboardServer((WS_HOST, HTTP_PORT), DashboardHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"Dashboard running at http://{WS_HOST}:{HTTP_PORT}")
 
 
 async def ws_handler(websocket, path=None):
-    global active_lang, current_incident, current_txt_path
+    global active_lang, engine
     clients.add(websocket)
     try:
         await websocket.send(json.dumps({
             "type": "call_state",
-            "state": call_state,
-            "caller_id": caller_id,
-            "filename": current_txt_path.name if current_txt_path else "",
-        }, ensure_ascii=False))
-        if current_txt_path and current_txt_path.exists():
-            with file_lock:
-                safe_text = current_txt_path.read_text(encoding="utf-8-sig", errors="replace")
-            await websocket.send(json.dumps({
-                "type": "file_sync",
-                "filename": current_txt_path.name,
-                "content": safe_text,
-                "incident": current_incident,
-            }, ensure_ascii=False))
-
+            "state": "TRANSCRIBING" if is_transcribing else "IDLE",
+            "lang": active_lang,
+        }))
+        await websocket.send(json.dumps({
+            "type": "engine",
+            "engine": engine,
+            "api_key_ready": cloud_transcriber.has_api_key(),
+        }))
         try:
             async for message in websocket:
-                data = json.loads(message)
+                try:
+                    data = json.loads(message)
+                except json.JSONDecodeError:
+                    continue
                 action = data.get("action")
                 if action == "set_lang" and data.get("lang") in recognizers:
                     active_lang = data["lang"]
-                elif action == "simulate_ringing":
-                    handle_incoming(data.get("caller_id", "9847012345"))
-                elif action == "call_start":
-                    handle_call_start(data.get("caller_id", "Unknown"))
-                elif action == "call_end":
-                    handle_call_end()
-                elif action == "set_incident":
-                    code = data.get("code", "")
-                    if code in INCIDENT_RULES:
-                        rule = INCIDENT_RULES[code]
-                        with transcript_lock:
-                            current_incident = {
-                                "code": code,
-                                "label": rule["label"],
-                                "dispatch": rule["dispatch"],
-                                "priority": rule["priority"],
-                                "confidence": 1.0,
-                            }
-                        write_txt_file(sync_ui=True)
-                    elif code == "GENERAL_INQUIRY":
-                        with transcript_lock:
-                            current_incident = {
-                                "code": "GENERAL_INQUIRY",
-                                "label": "General Inquiry / Unclassified",
-                                "dispatch": "Police Control (100)",
-                                "priority": "NORMAL",
-                                "confidence": 1.0,
-                            }
-                        write_txt_file(sync_ui=True)
-                elif action == "save_note":
-                    content = data.get("content", "")
-                    if not isinstance(content, str):
-                        continue
-                    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-                    with file_lock:
-                        with transcript_lock:
-                            transcript_lines[:] = extract_transcript_lines(content)
-                        if current_txt_path is None:
-                            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-                            current_txt_path = TRANSCRIPTS_DIR / f"Call_{stamp}_Manual.txt"
-                        with open(current_txt_path, "w", encoding="utf-8-sig", newline="\n") as f:
-                            f.write(content)
-                            f.flush()
-                elif action in ("open_notepad", "open_txt"):
-                    if current_txt_path and current_txt_path.exists():
-                        subprocess.Popen(["xdg-open", str(current_txt_path)])
+                elif action == "set_engine":
+                    engine = "cloud" if data.get("engine") == "cloud" else "local"
+                    broadcast({"type": "engine", "engine": engine, "api_key_ready": cloud_transcriber.has_api_key()})
+                    if engine == "cloud" and not cloud_transcriber.has_api_key():
+                        broadcast({"type": "error", "message": "Gemini API key is not configured."})
+                elif action in ("transcribe", "call_start"):
+                    start_transcribe()
+                elif action in ("finish", "call_end"):
+                    finish_transcribe()
+                elif action == "save_summary":
+                    save_summary(data.get("content", ""))
         except ConnectionClosed:
             pass
     finally:
@@ -636,18 +471,15 @@ async def ws_handler(websocket, path=None):
 async def run_server(device=None):
     global ws_loop
     ws_loop = asyncio.get_running_loop()
+    start_dashboard_server()
+    capture_threads = [
+        threading.Thread(target=audio_capture_worker, args=(device,), daemon=True),
+        threading.Thread(target=system_output_capture_worker, daemon=True),
+    ]
+    for thread in capture_threads:
+        thread.start()
     async with serve(ws_handler, WS_HOST, WS_PORT):
-        threading.Thread(target=udp_hook_listener, daemon=True).start()
-        threading.Thread(target=linphone_monitor_loop, daemon=True).start()
-        capture_threads = [
-            threading.Thread(target=audio_capture_worker, args=(device, "OPERATOR"), daemon=True),
-            threading.Thread(target=system_output_capture_worker, daemon=True),
-        ]
-        for thread in capture_threads:
-            thread.start()
-
-        print(f"Linux Transcriber WebSocket running on ws://{WS_HOST}:{WS_PORT} (UDP hook :{UDP_PORT})")
-        print("Waiting for an explicit softphone or UI call-start event.")
+        print(f"WebSocket running on ws://{WS_HOST}:{WS_PORT}")
         try:
             await asyncio.Future()
         finally:
@@ -656,33 +488,17 @@ async def run_server(device=None):
                 thread.join(timeout=2.0)
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Main
-# ──────────────────────────────────────────────────────────────────────
-
 def main():
-    global is_transcribing, current_state, CALLER_DEVICE, OPERATOR_DEVICE
-
-    parser = argparse.ArgumentParser(description="Nepal Police Linux Call Transcriber Worker")
+    parser = argparse.ArgumentParser(description="WhatsApp Call Transcriber Worker")
     parser.add_argument("--device", type=int, default=None, help="Microphone input device index (sounddevice)")
-    parser.add_argument("--list-devices", action="store_true", help="List audio input devices and exit")
     args = parser.parse_args()
-
-    if args.list_devices:
-        list_audio_input_devices()
-        return
-
     init_recognizers()
     try:
         asyncio.run(run_server(device=args.device))
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            print(
-                f"ERROR: WebSocket port {WS_PORT} is already in use. "
-                "Stop the other transcriber worker before starting another.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+            print(f"ERROR: Port {WS_PORT} or {HTTP_PORT} is already in use.", file=sys.stderr)
+            raise SystemExit(1)
         raise
 
 

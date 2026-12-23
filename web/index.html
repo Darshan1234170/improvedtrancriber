@@ -1,365 +1,382 @@
 <!DOCTYPE html>
-<html lang="ne">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nepal Police Control Room - Live Call Transcription</title>
+<title>WhatsApp Call Transcriber</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: "Segoe UI", "Nirmala UI", "Noto Sans Devanagari", sans-serif;
-    background: #eef0f3;
-    color: #111827;
+    background: #f1f5f9;
+    color: #0f172a;
     height: 100vh;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
   }
-  .ws-banner {
-    background: #b91c1c;
-    color: #ffffff;
+  header {
+    background: #0f172a;
+    color: #f8fafc;
+    padding: 14px 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header h1 { font-size: 18px; font-weight: 700; }
+  .status {
     font-size: 12px;
     font-weight: 700;
-    padding: 5px 14px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: #7f1d1d;
+    color: #fff;
   }
-  .ws-banner.connected { background: #0b3d6b; }
-  .strip {
-    background: #ffffff;
-    border-bottom: 1px solid #bfc6d0;
-    padding: 7px 14px;
+  .status.connected { background: #15803d; }
+  .toolbar {
+    background: #fff;
+    border-bottom: 1px solid #cbd5e1;
+    padding: 12px 22px;
     display: flex;
+    align-items: center;
     flex-wrap: wrap;
-    gap: 8px;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 13px;
+    gap: 12px;
   }
-  .strip-group { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
-  .label { font-weight: 600; color: #374151; }
-  .call-state {
-    font-weight: 700;
-    padding: 3px 8px;
-    border: 1px solid #9ca3af;
-    background: #f3f4f6;
-    color: #111827;
+  .field { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: #334155; }
+  select {
+    border: 1px solid #94a3b8;
+    border-radius: 6px;
+    padding: 8px 10px;
+    font: inherit;
+    background: #fff;
+    color: #0f172a;
   }
-  .call-state.ringing { background: #fef3c7; border-color: #d97706; color: #92400e; }
-  .call-state.incall { background: #dcfce7; border-color: #15803d; color: #14532d; }
-  .call-state.ended { background: #fee2e2; border-color: #b91c1c; color: #7f1d1d; }
-
-  input[type="text"], select {
-    border: 1px solid #9ca3af;
-    background: #ffffff;
-    color: #111827;
-    padding: 4px 8px;
-    font-size: 13px;
-    font-family: inherit;
-  }
+  .spacer { flex: 1; }
   button {
-    border: 1px solid #6b7280;
-    background: #f9fafb;
-    color: #111827;
-    padding: 4px 10px;
+    border: none;
+    border-radius: 6px;
+    padding: 10px 22px;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  #btnStart { background: #15803d; color: #fff; }
+  #btnStart:hover:not(:disabled) { background: #166534; }
+  #btnFinish { background: #b91c1c; color: #fff; }
+  #btnFinish:hover:not(:disabled) { background: #991b1b; }
+  .recording-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: #ef4444; display: none;
+  }
+  .recording-dot.active { display: inline-block; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: 0.25; } }
+  #notice {
+    display: none;
+    background: #fef3c7;
+    color: #92400e;
+    border-bottom: 1px solid #fcd34d;
+    padding: 7px 22px;
     font-size: 12px;
     font-weight: 600;
-    cursor: pointer;
-    display: inline-block;
   }
-  button:hover { background: #e5e7eb; }
-  button.primary { background: #0b3d6b; color: #ffffff; border-color: #0b3d6b; }
-  button.primary:hover { background: #082d50; }
-  button.danger { background: #b91c1c; color: #ffffff; border-color: #991b1b; }
-
-  .incident-bar {
+  #notice.visible { display: block; }
+  #notice.error { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }
+  main {
+    flex: 1;
+    margin: 16px 22px;
+    background: #fff;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-height: 0;
+  }
+  .pane-title {
     background: #f8fafc;
-    border-bottom: 1px solid #bfc6d0;
-    padding: 7px 14px;
+    border-bottom: 1px solid #e2e8f0;
+    padding: 10px 16px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #475569;
     display: flex;
     justify-content: space-between;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 10px;
-    font-size: 13px;
   }
-  .priority-tag {
+  #feed {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 18px;
+    font-size: 15px;
+    line-height: 1.65;
+  }
+  .empty { color: #94a3b8; font-style: italic; }
+  .line { display: flex; gap: 10px; margin-bottom: 10px; align-items: baseline; }
+  .time { color: #94a3b8; font-size: 12px; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+  .speaker {
+    font-size: 12px;
     font-weight: 700;
     padding: 2px 8px;
-    color: #ffffff;
-    background: #0b3d6b;
-    font-size: 12px;
+    border-radius: 4px;
+    flex: 0 0 auto;
   }
-  .priority-tag.CRITICAL { background: #b91c1c; }
-  .priority-tag.HIGH { background: #b45309; }
-  .priority-tag.MEDIUM { background: #0b3d6b; }
-  .priority-tag.LOW { background: #4b5563; }
-
-  .workspace {
-    flex: 1;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-    padding: 10px;
-    min-height: 0;
+  .speaker.sender { background: #dbeafe; color: #1d4ed8; }
+  .speaker.receiver { background: #dcfce7; color: #15803d; }
+  .text { white-space: pre-wrap; word-break: break-word; }
+  #interim {
+    border-top: 1px solid #e2e8f0;
+    padding: 10px 18px;
+    min-height: 44px;
+    color: #64748b;
+    font-size: 14px;
+    font-style: italic;
   }
-  .pane {
-    background: #ffffff;
-    border: 1px solid #bfc6d0;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-  }
-  .pane-header {
-    background: #e5e7eb;
-    border-bottom: 1px solid #bfc6d0;
-    padding: 6px 12px;
+  footer {
+    background: #fff;
+    border-top: 1px solid #cbd5e1;
+    padding: 10px 22px;
     font-size: 13px;
-    font-weight: 700;
+    color: #334155;
     display: flex;
-    justify-content: space-between;
     align-items: center;
-  }
-  .stream-body {
-    flex: 1;
-    padding: 12px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
+    flex-wrap: wrap;
     gap: 10px;
   }
-  .utt {
-    border-left: 4px solid #0b3d6b;
-    background: #f9fafb;
-    padding: 8px 12px;
-    border-top: 1px solid #e5e7eb;
-    border-right: 1px solid #e5e7eb;
-    border-bottom: 1px solid #e5e7eb;
-  }
-  .utt.op { border-left-color: #15803d; }
-  .utt-meta { font-size: 11px; color: #4b5563; margin-bottom: 3px; font-weight: 600; }
-  .utt-text { font-size: 18px; line-height: 1.6; color: #111827; }
-  .interim-box {
-    border: 1px solid #d97706;
-    border-left: 4px solid #d97706;
-    background: #fef9c3;
-    padding: 8px 12px;
-    font-size: 18px;
-    line-height: 1.5;
-    color: #111827;
+  #download, #downloadSummary { color: #1d4ed8; font-weight: 700; text-decoration: none; display: none; }
+  #download:hover, #downloadSummary:hover { text-decoration: underline; }
+  .summary {
+    margin: 0 22px 16px;
+    background: #fff;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
     display: none;
+    flex-direction: column;
+    overflow: hidden;
+    max-height: 42vh;
   }
-  textarea#notepad {
+  .summary.visible { display: flex; }
+  .summary-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  #summaryStatus { font-size: 12px; font-weight: 400; color: #64748b; }
+  #btnSaveSummary { background: #0f172a; color: #fff; padding: 6px 14px; font-size: 12px; }
+  #summaryBox {
     flex: 1;
-    width: 100%;
     border: none;
+    padding: 12px 18px;
+    font: 13px/1.55 "Segoe UI", "Nirmala UI", "Noto Sans Devanagari", sans-serif;
+    color: #0f172a;
     resize: none;
-    padding: 12px;
-    font-family: "Nirmala UI", "Noto Sans Devanagari", "Consolas", monospace;
-    font-size: 17px;
-    line-height: 1.6;
-    color: #111827;
-    background: #ffffff;
+    min-height: 140px;
     outline: none;
-  }
-  .pane-footer {
-    background: #f3f4f6;
-    border-top: 1px solid #d1d5db;
-    padding: 4px 12px;
-    font-size: 12px;
-    font-weight: 600;
-    color: #15803d;
   }
 </style>
 </head>
 <body>
-
-<div id="wsBanner" class="ws-banner">
-  <span>NEPAL POLICE CONTROL ROOM — LIVE CALL TRANSCRIPTION</span>
-  <span id="wsStatus">WS: Disconnected 127.0.0.1:8766</span>
-  <span id="softphoneStatus">Softphone: Checking...</span>
-</div>
-
-<div class="strip">
-  <div class="strip-group">
-    <span class="label">Status:</span>
-    <span id="callState" class="call-state">STANDBY</span>
-    <span id="callTimer" style="font-weight:700;">00:00</span>
-    <span class="label">Caller ID:</span>
-    <input type="text" id="callerInput" placeholder="Caller ID" style="width:125px;">
-    <button class="primary" onclick="sendCmd({action:'call_start', caller_id: callerInput.value})">Pick Up / Start Call</button>
-    <button class="danger" onclick="sendCmd({action:'call_end'})">End Call</button>
-  </div>
-  <div class="strip-group">
-    <button class="primary" onclick="sendCmd({action:'open_txt'})">Open .txt</button>
-    <button onclick="copyAll()">Copy Transcript</button>
-    <button onclick="clearStream()">Clear</button>
-  </div>
-</div>
-
-<div class="incident-bar">
-  <div class="strip-group">
-    <span class="label">Language:</span>
-    <select id="langSelect" onchange="sendCmd({action:'set_lang', lang:this.value})">
-      <option value="ne" selected>नेपाली (Nepali)</option>
-      <option value="hi">हिन्दी (Hindi)</option>
+<header>
+  <h1>WhatsApp Call Transcriber</h1>
+  <span id="status" class="status">Disconnected</span>
+</header>
+<div class="toolbar">
+  <label class="field">Language
+    <select id="lang">
+      <option value="ne">Nepali</option>
+      <option value="hi">Hindi</option>
     </select>
-    <span class="label" style="margin-left:8px;">Incident:</span>
-    <strong id="incidentLabel">General Inquiry / Unclassified</strong>
-    <span class="label" style="margin-left:6px;">Priority:</span>
-    <span id="priorityTag" class="priority-tag">NORMAL</span>
-    <span class="label" style="margin-left:6px;">Dispatch:</span>
-    <strong id="dispatchLabel">Police Control (100)</strong>
-  </div>
-  <div class="strip-group">
-    <span class="label">Override:</span>
-    <select id="incidentOverride" onchange="if(this.value) sendCmd({action:'set_incident', code:this.value})">
-      <option value="">-- Auto Detect --</option>
-      <option value="ROAD_ACCIDENT">Road Accident / Traffic</option>
-      <option value="ASSAULT_VIOLENCE">Assault / Fight / Threat</option>
-      <option value="THEFT_ROBBERY">Theft / Robbery / Burglary</option>
-      <option value="WOMEN_CHILD_MISSING">Women / Child / Missing</option>
-      <option value="FIRE_DISASTER">Fire / Landslide / Flood</option>
-      <option value="MEDICAL_AMBULANCE">Medical Emergency</option>
-      <option value="PUBLIC_NUISANCE_NARCOTICS">Narcotics / Disturbance</option>
-      <option value="GENERAL_INQUIRY">General Inquiry</option>
+  </label>
+  <span class="spacer"></span>
+  <label class="field">Engine
+    <select id="engine">
+      <option value="local">Local (offline)</option>
+      <option value="cloud">Cloud (Gemini)</option>
     </select>
-  </div>
+  </label>
+  <span id="dot" class="recording-dot"></span>
+  <button id="btnStart">Transcribe</button>
+  <button id="btnFinish" disabled>Finish</button>
 </div>
-
-<div class="workspace">
-  <div class="pane">
-    <div class="pane-header">
-      <span>Live Incoming Stream</span>
-      <span style="font-weight:400; color:#4b5563;">Real-time Nepali / Hindi ASR</span>
-    </div>
-    <div id="streamBody" class="stream-body">
-      <div style="color:#6b7280; font-style:italic;">Waiting for a confirmed call, or click "Pick Up / Start Call"...</div>
-      <div id="interimBox" class="interim-box"></div>
+<div id="notice"></div>
+<main>
+  <div class="pane-title"><span>Live Transcript</span><span id="count">0 lines</span></div>
+  <div id="feed"><div class="empty">Click Transcribe when the WhatsApp call starts.</div></div>
+  <div id="interim"></div>
+</main>
+<section id="summaryPanel" class="summary">
+  <div class="pane-title">
+    <span>Summary Report <span id="summaryStatus"></span></span>
+    <div class="summary-actions">
+      <button id="btnSaveSummary">Save summary</button>
+      <a id="downloadSummary" href="#" download>Download summary</a>
     </div>
   </div>
-
-  <div class="pane">
-    <div class="pane-header">
-      <span>Transcript Editor (Auto-Saved to Notepad .txt)</span>
-    </div>
-    <textarea id="notepad" placeholder="Transcript lines auto-save here as you speak. You can edit text directly..."></textarea>
-    <div id="fileFooter" class="pane-footer">File: Waiting for conversation...</div>
-  </div>
-</div>
-
+  <textarea id="summaryBox" spellcheck="false"></textarea>
+</section>
+<footer>
+  <span id="saveStatus">No transcript saved yet.</span>
+  <a id="download" href="#" download>Download .txt</a>
+</footer>
 <script>
-let ws = null, timerInterval = null, callSeconds = 0, saveTimer = null, currentFilename = "";
-const streamBody = document.getElementById("streamBody");
-const interimBox = document.getElementById("interimBox");
-const notepad = document.getElementById("notepad");
-const fileFooter = document.getElementById("fileFooter");
-const callStateEl = document.getElementById("callState");
-const callTimerEl = document.getElementById("callTimer");
-const callerInput = document.getElementById("callerInput");
+  const statusEl = document.getElementById('status');
+  const langEl = document.getElementById('lang');
+  const engineEl = document.getElementById('engine');
+  const noticeEl = document.getElementById('notice');
+  const btnStart = document.getElementById('btnStart');
+  const btnFinish = document.getElementById('btnFinish');
+  const dotEl = document.getElementById('dot');
+  const feedEl = document.getElementById('feed');
+  const interimEl = document.getElementById('interim');
+  const countEl = document.getElementById('count');
+  const saveStatusEl = document.getElementById('saveStatus');
+  const downloadEl = document.getElementById('download');
+  const summaryPanel = document.getElementById('summaryPanel');
+  const summaryBox = document.getElementById('summaryBox');
+  const summaryStatusEl = document.getElementById('summaryStatus');
+  const downloadSummaryEl = document.getElementById('downloadSummary');
+  let ws = null;
+  let lineCount = 0;
 
-function startTimer() {
-  stopTimer();
-  callSeconds = 0;
-  callTimerEl.textContent = "00:00";
-  timerInterval = setInterval(() => {
-    callSeconds++;
-    callTimerEl.textContent = `${String(Math.floor(callSeconds/60)).padStart(2,"0")}:${String(callSeconds%60).padStart(2,"0")}`;
-  }, 1000);
-}
-function stopTimer() { if (timerInterval) { clearInterval(timerInterval); timerInterval = null; } }
-function sendCmd(obj) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
-function copyAll() { navigator.clipboard.writeText(notepad.value); fileFooter.textContent = "Copied full transcript to clipboard"; }
-function clearStream() {
-  streamBody.innerHTML = "";
-  streamBody.appendChild(interimBox);
-  interimBox.style.display = "none";
-  interimBox.textContent = "";
-}
-
-function updateIncidentUI(inc) {
-  if (!inc) return;
-  document.getElementById("incidentLabel").textContent = inc.label;
-  document.getElementById("dispatchLabel").textContent = inc.dispatch;
-  const tag = document.getElementById("priorityTag");
-  tag.textContent = inc.priority;
-  tag.className = "priority-tag " + inc.priority;
-}
-
-notepad.addEventListener("input", () => {
-  fileFooter.textContent = "Saving edits...";
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    sendCmd({ action: "save_note", content: notepad.value });
-    fileFooter.textContent = currentFilename ? `File: ${currentFilename} (Saved)` : "Saved";
-  }, 400);
-});
-
-function connectWS() {
-  const wsBanner = document.getElementById("wsBanner");
-  const wsStatus = document.getElementById("wsStatus");
-  ws = new WebSocket("ws://127.0.0.1:8766");
-
-  ws.onopen = () => {
-    wsBanner.classList.add("connected");
-    wsStatus.textContent = "WS: Connected 127.0.0.1:8766";
-    sendCmd({ action: "set_lang", lang: document.getElementById("langSelect").value });
-  };
-
-  ws.onclose = () => {
-    wsBanner.classList.remove("connected");
-    wsStatus.textContent = "WS: Disconnected 127.0.0.1:8766 (Reconnecting...)";
-    setTimeout(connectWS, 1500);
-  };
-
-  ws.onmessage = (ev) => {
-    const d = JSON.parse(ev.data);
-    if (d.type === "microsip_status") {
-      document.getElementById("softphoneStatus").textContent =
-        `${d.client || "Softphone"}: ${d.running ? "Running" : "Standby"}`;
-    } else if (d.type === "call_state") {
-      if (d.caller_id) callerInput.value = d.caller_id;
-      if (d.filename) { currentFilename = d.filename; fileFooter.textContent = `File: ${currentFilename}`; }
-      if (d.state === "RINGING") {
-        callStateEl.textContent = "RINGING";
-        callStateEl.className = "call-state ringing";
-      } else if (d.state === "IN_CALL") {
-        callStateEl.textContent = "IN CALL (Transcribing)";
-        callStateEl.className = "call-state incall";
-        clearStream();
-        startTimer();
-      } else if (d.state === "ENDED") {
-        callStateEl.textContent = "ENDED (Saved)";
-        callStateEl.className = "call-state ended";
-        interimBox.style.display = "none";
-        stopTimer();
-      }
-    } else if (d.type === "interim") {
-      interimBox.style.display = "block";
-      interimBox.textContent = `[${d.speaker || "CALLER"}]: ${d.text}`;
-      streamBody.scrollTop = streamBody.scrollHeight;
-    } else if (d.type === "final") {
-      interimBox.style.display = "none";
-      const row = document.createElement("div");
-      row.className = "utt" + (d.speaker === "OPERATOR" ? " op" : "");
-      row.innerHTML = `<div class="utt-meta">[${d.time}] ${d.speaker || "CALLER"} (${(d.lang || "ne").toUpperCase()})</div><div class="utt-text"></div>`;
-      row.querySelector(".utt-text").textContent = d.text;
-      streamBody.insertBefore(row, interimBox);
-      streamBody.scrollTop = streamBody.scrollHeight;
-      if (d.incident) updateIncidentUI(d.incident);
-    } else if (d.type === "file_sync") {
-      if (d.filename) currentFilename = d.filename;
-      if (typeof d.content === "string") {
-        notepad.value = d.content;
-        notepad.scrollTop = notepad.scrollHeight;
-      }
-      if (d.incident) updateIncidentUI(d.incident);
-      fileFooter.textContent = currentFilename ? `File: ${currentFilename} (Auto-saved)` : "Saved";
+  function setNotice(text, isError) {
+    if (!text) {
+      noticeEl.classList.remove('visible', 'error');
+      noticeEl.textContent = '';
+      return;
     }
-  };
-}
-connectWS();
+    noticeEl.textContent = text;
+    noticeEl.classList.toggle('error', !!isError);
+    noticeEl.classList.add('visible');
+  }
+
+  function setTranscribing(on) {
+    btnStart.disabled = on;
+    btnFinish.disabled = !on;
+    dotEl.classList.toggle('active', on);
+  }
+
+  function clearFeed(isRecording) {
+    feedEl.innerHTML = '';
+    interimEl.textContent = '';
+    lineCount = 0;
+    countEl.textContent = '0 lines';
+    saveStatusEl.textContent = isRecording ? 'Recording... click Finish to save.' : 'No transcript saved yet.';
+    downloadEl.style.display = 'none';
+    summaryPanel.classList.remove('visible');
+    summaryBox.value = '';
+    downloadSummaryEl.style.display = 'none';
+  }
+
+  function appendLine(time, speaker, text) {
+    if (lineCount === 0) feedEl.innerHTML = '';
+    const row = document.createElement('div');
+    row.className = 'line';
+    const t = document.createElement('span');
+    t.className = 'time';
+    t.textContent = time || '';
+    const sp = document.createElement('span');
+    sp.className = 'speaker ' + speaker;
+    sp.textContent = speaker + ':';
+    const tx = document.createElement('span');
+    tx.className = 'text';
+    tx.textContent = text;
+    row.append(t, sp, tx);
+    feedEl.appendChild(row);
+    feedEl.scrollTop = feedEl.scrollHeight;
+    lineCount++;
+    countEl.textContent = lineCount + (lineCount === 1 ? ' line' : ' lines');
+  }
+
+  function connect() {
+    ws = new WebSocket('ws://' + location.hostname + ':8766');
+    ws.onopen = () => {
+      statusEl.textContent = 'Connected';
+      statusEl.classList.add('connected');
+      ws.send(JSON.stringify({ action: 'set_lang', lang: langEl.value }));
+      ws.send(JSON.stringify({ action: 'set_engine', engine: engineEl.value }));
+    };
+    ws.onclose = () => {
+      statusEl.textContent = 'Disconnected';
+      statusEl.classList.remove('connected');
+      setTranscribing(false);
+      setTimeout(connect, 2000);
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === 'call_state') {
+        setTranscribing(msg.state === 'TRANSCRIBING');
+        if (msg.state === 'TRANSCRIBING') clearFeed(true);
+      } else if (msg.type === 'engine') {
+        engineEl.value = msg.engine;
+        if (msg.engine === 'cloud') {
+          setNotice(msg.api_key_ready
+            ? 'Cloud mode (Gemini Transcribe 1) - lines appear after each short pause.'
+            : 'Cloud mode selected - Gemini API key is not configured yet.', !msg.api_key_ready);
+        } else {
+          setNotice('');
+        }
+      } else if (msg.type === 'cloud_pending') {
+        setNotice('Gemini is transcribing ' + msg.speaker + '...');
+      } else if (msg.type === 'error') {
+        setNotice('Error: ' + msg.message, true);
+      } else if (msg.type === 'final') {
+        interimEl.textContent = '';
+        if (engineEl.value === 'cloud') setNotice('');
+        appendLine(msg.time, msg.speaker, msg.text);
+      } else if (msg.type === 'interim') {
+        interimEl.textContent = msg.speaker + ': ' + msg.text + ' ...';
+      } else if (msg.type === 'saved') {
+        setNotice('');
+        setTranscribing(false);
+        interimEl.textContent = '';
+        if (msg.filename) {
+          saveStatusEl.textContent = 'Saved: ' + msg.path;
+          downloadEl.href = '/transcripts/' + encodeURIComponent(msg.filename);
+          downloadEl.download = msg.filename;
+          downloadEl.style.display = 'inline';
+        } else {
+          saveStatusEl.textContent = 'No speech detected; nothing saved.';
+        }
+        if (msg.summary) {
+          summaryBox.value = msg.summary;
+          summaryStatusEl.textContent = '- auto-generated, review and edit before filing';
+          downloadSummaryEl.href = '/transcripts/' + encodeURIComponent(msg.summary_filename);
+          downloadSummaryEl.download = msg.summary_filename;
+          downloadSummaryEl.style.display = 'inline';
+          summaryPanel.classList.add('visible');
+        } else {
+          summaryPanel.classList.remove('visible');
+        }
+      } else if (msg.type === 'summary_saved') {
+        summaryStatusEl.textContent = '- saved: ' + msg.filename;
+      }
+    };
+  }
+
+  btnStart.addEventListener('click', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ action: 'transcribe' }));
+    }
+  });
+  btnFinish.addEventListener('click', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ action: 'finish' }));
+    }
+  });
+  langEl.addEventListener('change', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ action: 'set_lang', lang: langEl.value }));
+    }
+  });
+  engineEl.addEventListener('change', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ action: 'set_engine', engine: engineEl.value }));
+    }
+  });
+  document.getElementById('btnSaveSummary').addEventListener('click', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ action: 'save_summary', content: summaryBox.value }));
+    }
+  });
+  connect();
 </script>
 </body>
 </html>
