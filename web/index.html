@@ -542,7 +542,7 @@
           <label class="field">Engine
             <select id="engine">
               <option value="local">Local (offline)</option>
-              <option value="cloud">Cloud (Gemini)</option>
+              <option value="cloud">Cloud (Server)</option>
             </select>
           </label>
           <span class="spacer"></span>
@@ -918,10 +918,10 @@
         $('engine').value = msg.engine;
         $('engineChip').textContent = 'ENGINE: ' + msg.engine.toUpperCase();
         setNotice(msg.engine === 'cloud'
-          ? (msg.api_key_ready ? 'Cloud mode (Gemini Transcribe 1) ready.' : 'Cloud mode selected but Gemini API key is not configured.')
+          ? (msg.api_key_ready ? 'Cloud mode ready. Sending to server.' : 'Cloud mode selected but server key is not configured.')
           : '', msg.engine === 'cloud' && !msg.api_key_ready);
       } else if (msg.type === 'cloud_pending') {
-        setNotice('Gemini is transcribing ' + msg.speaker + '...');
+        setNotice('Sending to server (' + msg.speaker + ')...');
       } else if (msg.type === 'error') {
         setNotice('Error: ' + msg.message, true);
       } else if (msg.type === 'final') {
